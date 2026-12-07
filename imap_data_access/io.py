@@ -1,8 +1,10 @@
 """Input/output capabilities for the IMAP data processing pipeline."""
 
 import contextlib
+import datetime
 import logging
 import os
+import re
 from pathlib import Path
 from time import sleep
 from typing import Optional, Union
@@ -152,6 +154,93 @@ def download(file_path: Union[Path, str]) -> Path:
     return destination
 
 
+_DATE_ONLY = re.compile(r"\d{8}")
+
+# The query parameters that select files by their nominal coverage.
+_OVERLAP_PARAMETERS = ("overlap_start", "overlap_end")
+
+
+def _parse_query_time(value, name: str) -> datetime.datetime:
+    """Return a time given to a query as a timezone-aware UTC datetime.
+
+    This reads every time a query takes: today ``overlap_start`` and
+    ``overlap_end``, and later ``start_date`` and ``end_date``, once the SDC
+    accepts timestamps for them.
+
+    Parameters
+    ----------
+    value : str, datetime.datetime or datetime.date
+        A ``YYYYMMDD`` date, which means midnight UTC, or an ISO 8601 timestamp
+        such as ``2025-11-07T03:00:00Z``. A timestamp without a UTC offset is
+        taken to be in UTC, and one with another offset is converted to UTC. A
+        ``datetime.datetime`` or ``datetime.date`` is read the same way.
+    name : str
+        The parameter's name, for the error message.
+
+    Returns
+    -------
+    datetime.datetime
+        The time, in UTC.
+
+    Raises
+    ------
+    ValueError
+        If the value can't be read as a time.
+    """
+    if isinstance(value, datetime.datetime):
+        time = value
+    elif isinstance(value, datetime.date):
+        time = datetime.datetime(value.year, value.month, value.day)
+    else:
+        text = str(value).strip()
+        try:
+            if _DATE_ONLY.fullmatch(text):
+                time = datetime.datetime.strptime(text, "%Y%m%d")
+            else:
+                # Python 3.10's fromisoformat doesn't accept a "Z" for UTC.
+                if text[-1:] in ("Z", "z"):
+                    text = text[:-1] + "+00:00"
+                time = datetime.datetime.fromisoformat(text)
+        except ValueError as error:
+            raise ValueError(
+                f"Invalid {name} '{value}'. Use a YYYYMMDD date or an ISO 8601 "
+                "timestamp, e.g. 2025-11-07T03:00:00Z."
+            ) from error
+    if time.tzinfo is None:
+        return time.replace(tzinfo=datetime.timezone.utc)
+    return time.astimezone(datetime.timezone.utc)
+
+
+def _format_query_time(time: datetime.datetime) -> str:
+    """Return a UTC time as the ISO 8601 text the SDC's API takes, with a Z."""
+    return time.astimezone(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _validate_overlap_parameters(**kwargs) -> None:
+    """Check the coverage overlap times given to a query.
+
+    Parameters
+    ----------
+    **kwargs
+        The query's parameters, as given to query().
+
+    Raises
+    ------
+    ValueError
+        If a time can't be read, the start isn't before the end, or the table
+        is spice, whose files have no nominal coverage.
+    """
+    overlap = {}
+    for name in _OVERLAP_PARAMETERS:
+        if kwargs.get(name) is None:
+            continue
+        if kwargs.get("table") == "spice":
+            raise ValueError(f"{name} doesn't apply to the spice table.")
+        overlap[name] = _parse_query_time(kwargs[name], name)
+    if len(overlap) == 2 and overlap["overlap_start"] >= overlap["overlap_end"]:
+        raise ValueError("overlap_start must be before overlap_end.")
+
+
 # Too many branches (16 >12)
 # ruff: noqa: PLR0912
 def _validate_query_parameters(**kwargs) -> None:
@@ -217,6 +306,8 @@ def _validate_query_parameters(**kwargs) -> None:
         and not file_validation.ImapFilePath.is_valid_date(ingestion_end_date)
     ):
         raise ValueError("Not a valid ingestion end date, use format 'YYYYMMDD'.")
+
+    _validate_overlap_parameters(**kwargs)
 
     if repointing is not None:
         # check repointing follows 'repoint00000' format
@@ -340,6 +431,8 @@ def query(
     end_date: Optional[str] = None,
     ingestion_start_date: Optional[str] = None,
     ingestion_end_date: Optional[str] = None,
+    overlap_start: Optional[Union[str, datetime.date]] = None,
+    overlap_end: Optional[Union[str, datetime.date]] = None,
     repointing: Optional[Union[str, int]] = None,
     version: Optional[str] = None,
     major_version: Optional[Union[str, int]] = None,
@@ -366,7 +459,10 @@ def query(
         Descriptor of the data product / product name (e.g. ``burst``)
     start_date : str, optional
         Start date in YYYYMMDD format. Note this is to search for all files
-        with start dates on or after this value.
+        with start dates on or after this value. The SDC plans to change
+        ``start_date`` and ``end_date`` to select files by the time they
+        cover, as ``overlap_start`` and ``overlap_end`` do; to find files added
+        since a date, use ``ingestion_start_date``.
     end_date : str, optional
         End date in YYYYMMDD format. Note this is to search for all files
         with start dates before the requested end_date.
@@ -376,6 +472,16 @@ def query(
     ingestion_end_date : str, optional
         Ingestion end date in YYYYMMDD format. Note this is to search
         for all files with ingestion start dates before the requested end_date.
+    overlap_start, overlap_end : str, datetime.datetime or datetime.date, optional
+        Find the files whose nominal coverage, the time span a file is made to
+        cover, overlaps ``[overlap_start, overlap_end)``. Either can be given
+        alone. Each is a ``YYYYMMDD`` date, meaning midnight UTC, or an ISO
+        8601 timestamp such as ``2025-11-07T03:00:00Z``; a timestamp without
+        a UTC offset is taken to be in UTC. Science, quicklook and ancillary
+        files have coverage; SPICE files don't. A file whose coverage hasn't
+        been worked out yet never matches, so until the SDC has filled in
+        coverage for older files, these queries miss them. These are the way
+        to query by coverage until ``start_date`` and ``end_date`` change.
     repointing : str, optional
         Repointing string, in the format 'repoint00000'.
     version : str, optional
@@ -395,7 +501,10 @@ def query(
     Returns
     -------
     list
-        List of files matching the query
+        List of files matching the query. Science, quicklook and ancillary
+        files include ``nominal_coverage_start`` and ``nominal_coverage_end``:
+        ISO 8601 times in UTC, or None if the coverage hasn't been worked out
+        yet. An ancillary file with no end date has a start but no end.
     """
     # locals() gives us the keyword arguments passed to the function
     # and allows us to filter out the None values
@@ -430,6 +539,13 @@ def query(
             query_params["repointing"] = int(repointing[-5:])
         else:
             query_params["repointing"] = int(repointing)
+
+    # Send coverage times as ISO 8601 in UTC, however they were given.
+    for name in _OVERLAP_PARAMETERS:
+        if name in query_params:
+            query_params[name] = _format_query_time(
+                _parse_query_time(query_params[name], name)
+            )
 
     # Let the server resolve 'latest' for science instead of filtering here.
     if science_latest:

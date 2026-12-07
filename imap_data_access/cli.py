@@ -34,7 +34,7 @@ from imap_data_access.file_validation import (
     Version,
     generate_imap_file_path,
 )
-from imap_data_access.io import query, release, spice_query
+from imap_data_access.io import _parse_query_time, query, release, spice_query
 from imap_data_access.utils import ReleaseType
 from imap_data_access.webpoda import (
     download_daily_data,
@@ -67,6 +67,25 @@ def _format_science_version(item: dict) -> str:
     if minor is None:
         return str(item.get("version", ""))
     return str(Version(item.get("major_version"), minor))
+
+
+def _format_coverage_time(value) -> str:
+    """Return a nominal coverage time from a query result, as UTC to the second."""
+    try:
+        return _parse_query_time(value, "coverage").strftime("%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return str(value)
+
+
+def _coverage_cells(item: dict) -> list[str]:
+    """Return the Coverage Start and Coverage End cells for one query result."""
+    start, end = item.get("nominal_coverage_start"), item.get("nominal_coverage_end")
+    if not start:
+        return ["", ""]
+    return [
+        _format_coverage_time(start),
+        _format_coverage_time(end) if end else "no end",
+    ]
 
 
 def _print_query_results_table(query_results: list[dict]):
@@ -141,6 +160,13 @@ def _print_query_results_table(query_results: list[dict]):
     # Add Repointing to Science header
     if query_table == "science" and repointing_flag:
         headers_science.insert(-1, "Repointing")
+    # Add the nominal coverage after the dates, once any file has it
+    coverage_flag = query_table in ("science", "ancillary") and any(
+        item.get("nominal_coverage_start") for item in query_results
+    )
+    if coverage_flag:
+        headers_science[4:4] = ["Coverage Start", "Coverage End"]
+        headers_ancillary[4:4] = ["Coverage Start", "Coverage End"]
 
     # Set appropriate headers for desired table
     if query_table == "science":
@@ -180,6 +206,13 @@ def _print_query_results_table(query_results: list[dict]):
             len("Filename"),
             *(len(os.path.basename(item.get(file_key, ""))) for item in query_results),
         )
+
+    if coverage_flag:
+        coverage_cells = [_coverage_cells(item) for item in query_results]
+        for i, header in enumerate(["Coverage Start", "Coverage End"]):
+            column_widths[header] = max(
+                len(header), *(len(cells[i]) for cells in coverage_cells)
+            )
 
     # Create the format string dynamically based on the number of columns
     format_string = (
@@ -229,6 +262,9 @@ def _print_query_results_table(query_results: list[dict]):
             if repointing_flag:
                 # add repointing values
                 values.insert(-1, str(item.get("repointing", "")))
+        if coverage_flag:
+            # after the start date (science) or end date (ancillary)
+            values[4:4] = _coverage_cells(item)
         print(format_string.format(*values))
 
     # Close the table
@@ -255,6 +291,8 @@ def _query_parser(args: argparse.Namespace):
         "end_date",
         "ingestion_start_date",
         "ingestion_end_date",
+        "overlap_start",
+        "overlap_end",
         "repointing",
         "version",
         "major_version",
@@ -321,6 +359,13 @@ def _query_parser(args: argparse.Namespace):
 
     # SPICE query table
     elif args.table == "spice":
+        if (
+            getattr(args, "overlap_start", None) is not None
+            or getattr(args, "overlap_end", None) is not None
+        ):
+            raise ValueError(
+                "--overlap-start and --overlap-end don't apply to --table spice."
+            )
         spice_valid_args = [
             "start_date",
             "end_date",
@@ -477,6 +522,22 @@ def add_query_args(subparser: ArgumentParser) -> None:
         type=str,
         required=False,
         help="Ingestion end date for a range of file timestamps in YYYYMMDD format",
+    )
+    subparser.add_argument(
+        "--overlap-start",
+        type=str,
+        required=False,
+        help="Find files whose nominal coverage, the time span a file is made to "
+        "cover, ends after this time. A YYYYMMDD date (midnight UTC) or an ISO "
+        "8601 timestamp, e.g. 2025-11-07T03:00:00Z. Not for --table spice.",
+    )
+    subparser.add_argument(
+        "--overlap-end",
+        type=str,
+        required=False,
+        help="Find files whose nominal coverage starts before this time. Same "
+        "formats as --overlap-start. Files whose coverage the SDC hasn't worked "
+        "out yet don't match either option.",
     )
     subparser.add_argument(
         "--repointing",

@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import datetime
 import os
+import re
+import urllib.parse
 from http import HTTPStatus
 from io import BytesIO
 from pathlib import Path
@@ -1131,3 +1134,86 @@ def test_release_missing_manifest_file(mock_send_request, api_key, release_type)
     ):
         imap_data_access.release(release_type=release_type)
     assert mock_send_request.call_count == 0
+
+
+def _sent_query(mock_send_request) -> dict:
+    """Return the query parameters of the one request that was sent."""
+    mock_send_request.assert_called_once()
+    query_string = urllib.parse.urlsplit(mock_send_request.call_args[0][0].url).query
+    return dict(urllib.parse.parse_qsl(query_string))
+
+
+@pytest.mark.parametrize(
+    ("value", "sent"),
+    [
+        ("20251107", "2025-11-07T00:00:00Z"),
+        ("2025-11-07", "2025-11-07T00:00:00Z"),
+        ("2025-11-07T03:00:00Z", "2025-11-07T03:00:00Z"),
+        ("2025-11-07T03:12:00.421900+00:00", "2025-11-07T03:12:00.421900Z"),
+        ("2025-11-06T20:00:00-07:00", "2025-11-07T03:00:00Z"),
+        ("2025-11-07T03:00", "2025-11-07T03:00:00Z"),
+        (datetime.date(2025, 11, 7), "2025-11-07T00:00:00Z"),
+        (datetime.datetime(2025, 11, 7, 3), "2025-11-07T03:00:00Z"),
+        (
+            datetime.datetime(
+                2025, 11, 7, 5, tzinfo=datetime.timezone(datetime.timedelta(hours=2))
+            ),
+            "2025-11-07T03:00:00Z",
+        ),
+    ],
+)
+def test_query_overlap_formats(mock_send_request, value, sent):
+    """Overlap times go to the server as ISO 8601 in UTC, whatever their form."""
+    mock_send_request.return_value.json.return_value = []
+    imap_data_access.query(instrument="swe", overlap_start=value)
+    params = _sent_query(mock_send_request)
+    assert params["overlap_start"] == sent
+    assert "overlap_end" not in params
+
+
+def test_query_overlap_both(mock_send_request):
+    mock_send_request.return_value.json.return_value = []
+    imap_data_access.query(
+        instrument="hi", overlap_start="20251107", overlap_end="2025-11-08T12:00:00Z"
+    )
+    params = _sent_query(mock_send_request)
+    assert params["overlap_start"] == "2025-11-07T00:00:00Z"
+    assert params["overlap_end"] == "2025-11-08T12:00:00Z"
+    # Other parameters are sent unchanged
+    assert params["instrument"] == "hi"
+    assert params["table"] == "science"
+
+
+def test_query_overlap_alone_is_enough(mock_send_request):
+    """An overlap time counts as the one parameter a query needs."""
+    mock_send_request.return_value.json.return_value = []
+    imap_data_access.query(overlap_end="20251108")
+    assert _sent_query(mock_send_request)["overlap_end"] == "2025-11-08T00:00:00Z"
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        (
+            {"overlap_start": "2025-13-01"},
+            "Invalid overlap_start '2025-13-01'. Use a YYYYMMDD date or an ISO 8601",
+        ),
+        ({"overlap_end": "yesterday"}, "Invalid overlap_end 'yesterday'"),
+        (
+            {"overlap_start": "20251108", "overlap_end": "20251107"},
+            "overlap_start must be before overlap_end.",
+        ),
+        (
+            {"overlap_start": "20251107", "overlap_end": "2025-11-07T00:00:00Z"},
+            "overlap_start must be before overlap_end.",
+        ),
+        (
+            {"table": "spice", "overlap_start": "20251107"},
+            "overlap_start doesn't apply to the spice table.",
+        ),
+    ],
+)
+def test_query_overlap_invalid(mock_send_request, kwargs, message):
+    with pytest.raises(ValueError, match=re.escape(message)):
+        imap_data_access.query(instrument="swe", **kwargs)
+    mock_send_request.assert_not_called()
