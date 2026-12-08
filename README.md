@@ -58,6 +58,21 @@ $ imap-data-access query --instrument swe --ingestion-start-date 20240501 --inge
 
 > [!NOTE]
 > Ingestion date refers to when a file was added to the SDC, not the science start date of the data. Use `--ingestion-start-date` / `--ingestion-end-date` when you want to discover files that have been newly ingested since a given date (a "since" query), and use `--start-date` / `--end-date` when you want to filter by the science observation time. Combine ingestion date filters with at least one other parameter (e.g. `--instrument`) to avoid server errors.
+>
+> `--start-date` and `--end-date` match the date in a file's name. The SDC plans to change them to select files by the time they cover, as `--overlap-start` and `--overlap-end` do below. After that change, `--start-date` on its own will find files that cover any time after that date, so use `--ingestion-start-date` to find newly added files.
+
+Find the Hi files that cover any part of a time range
+
+```bash
+$ imap-data-access query --instrument hi --overlap-start 2025-11-07T00:00:00Z --overlap-end 2025-11-08T00:00:00Z
+```
+
+A file's nominal coverage is the time span it's made to cover: its day, its pointing, its 10-day window or its map window, or the dates in an ancillary file's name. `--overlap-start` and `--overlap-end` find the files whose coverage overlaps that range, from the start up to, but not including, the end. Either can be given alone. Each takes a `YYYYMMDD` date, meaning midnight UTC, or an ISO 8601 timestamp; a timestamp without a UTC offset is taken to be in UTC. Science, quicklook and ancillary files have coverage, and SPICE files don't.
+
+Each science, quicklook and ancillary result includes its coverage as `nominal_coverage_start` and `nominal_coverage_end`, ISO 8601 times in UTC, and the table shows them once any file has them. An ancillary file with no end date has a start but no end.
+
+> [!NOTE]
+> The SDC works out a file's coverage when the file arrives, and is filling it in for older files. Until it has, a file without coverage doesn't match these options, so queries by coverage can miss older files. A file that covers a pointing also gets its coverage only after the pointing has ended.
 
 Find all files during the year 2024 and return the response as raw json
 
@@ -124,6 +139,15 @@ results = imap_data_access.query(instrument="swe", ingestion_start_date="2024050
 results = imap_data_access.query(
     instrument="swe", ingestion_start_date="20240501", ingestion_end_date="20240601"
 )
+
+# Search for files whose nominal coverage overlaps a time range. Each time can
+# also be a datetime.datetime or datetime.date
+results = imap_data_access.query(
+    instrument="hi",
+    overlap_start="2025-11-07T00:00:00Z",
+    overlap_end="2025-11-08T00:00:00Z",
+)
+# Each result includes 'nominal_coverage_start' and 'nominal_coverage_end'
 
 # Download a file that was returned from the search
 imap_data_access.download("imap/mag/l0/2024/01/imap_mag_l0_raw_202040101_v001.pkts")

@@ -259,9 +259,16 @@ def test_file_versioning(
     prod_path = tmp_path / "prod.pkts"
     prod_path.write_bytes(b"\x00\x01")
     mock_download.return_value = prod_path
-    mock_query.return_value = [
-        {"minor_version": 1, "file_path": "imap_swapi_l0_raw_20241201_v001.pkts"},
-        {"minor_version": 2, "file_path": "imap_swapi_l0_raw_20241201_v002.pkts"},
+    # Each day already has minor versions 1 and 2.
+    mock_query.side_effect = lambda **kwargs: [
+        {
+            "minor_version": minor_version,
+            "start_date": kwargs["start_date"],
+            "file_path": (
+                f"imap_swapi_l0_raw_{kwargs['start_date']}_v00{minor_version}.pkts"
+            ),
+        }
+        for minor_version in (1, 2)
     ]
 
     mock_get_packet_times_ert.return_value = [
@@ -450,7 +457,11 @@ def test_compare_and_write_new_data_existing_minor_version_zero(
     prod_path.write_bytes(b"\x00\x01")
     mock_download.return_value = prod_path
     mock_query.return_value = [
-        {"minor_version": 0, "file_path": "imap_swapi_l0_raw_20241201_v000.pkts"}
+        {
+            "minor_version": 0,
+            "start_date": "20241201",
+            "file_path": "imap_swapi_l0_raw_20241201_v000.pkts",
+        }
     ]
 
     path = _compare_and_write_new_data(
@@ -482,7 +493,11 @@ def test_compare_and_write_new_data_changed(mock_query, mock_download, tmp_path)
     # One existing L0 file; its file_path is used to download the prod file
     # to compare against, and its minor_version to compute the next one.
     mock_query.return_value = [
-        {"minor_version": 1, "file_path": "imap_swapi_l0_raw_20241201_v001.pkts"}
+        {
+            "minor_version": 1,
+            "start_date": "20241201",
+            "file_path": "imap_swapi_l0_raw_20241201_v001.pkts",
+        }
     ]
 
     path = _compare_and_write_new_data(
@@ -514,7 +529,11 @@ def test_compare_and_write_new_data_unchanged(mock_query, mock_download, tmp_pat
     mock_download.return_value = prod_path
 
     mock_query.return_value = [
-        {"minor_version": 1, "file_path": "imap_swapi_l0_raw_20241201_v001.pkts"}
+        {
+            "minor_version": 1,
+            "start_date": "20241201",
+            "file_path": "imap_swapi_l0_raw_20241201_v001.pkts",
+        }
     ]
 
     path = _compare_and_write_new_data(
@@ -533,3 +552,55 @@ def test_compare_and_write_new_data_unchanged(mock_query, mock_download, tmp_pat
     ).construct_path()
     assert new_path.exists()
     assert prod_path.exists()
+
+
+@pytest.mark.parametrize(
+    ("repointing", "kept"),
+    [(None, ["day", "day-repoint5"]), (5, ["day-repoint5"]), (6, [])],
+)
+@patch("imap_data_access.webpoda.imap_data_access.download")
+@patch("imap_data_access.webpoda.imap_data_access.query")
+def test_compare_and_write_new_data_ignores_neighbouring_files(
+    mock_query, mock_download, tmp_path, repointing, kept
+):
+    """Only the day's (and pointing's) files count as existing L0 files.
+
+    Once the SDC matches start_date and end_date by coverage, the query can
+    also return files from neighbouring days or other pointings.
+    """
+    files = {
+        "previous day": {"start_date": "20241130", "repointing": None},
+        "day": {"start_date": "20241201", "repointing": None},
+        "day-repoint5": {"start_date": "20241201", "repointing": 5},
+    }
+    mock_query.return_value = [
+        {**fields, "minor_version": 1, "file_path": name}
+        for name, fields in files.items()
+    ]
+    prod_path = tmp_path / "prod.pkts"
+    prod_path.write_bytes(b"\x00\x01")
+    mock_download.return_value = prod_path
+
+    path = _compare_and_write_new_data(
+        instrument="swapi",
+        start_time=datetime.datetime(2024, 12, 1),
+        content=b"\x00\x01\x02",
+        repointing=repointing,
+    )
+
+    # With an existing file, the new data becomes minor version 2; without
+    # one, it's the first file, minor version 1.
+    expected_path = ScienceFilePath.generate_from_inputs(
+        instrument="swapi",
+        data_level="l0",
+        descriptor="raw",
+        start_time="20241201",
+        repointing=repointing,
+        major_version=1,
+        minor_version=2 if kept else 1,
+    ).construct_path()
+    assert path == expected_path
+    if kept:
+        assert mock_download.call_args.args[0] in kept
+    else:
+        mock_download.assert_not_called()

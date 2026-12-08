@@ -771,15 +771,24 @@ def _compare_and_write_new_data(
     # We branch on this explicitly rather than inferring it from the next
     # minor version, since an existing file at minor version 0 would also
     # produce a next version of 1.
-    current_l0_files = imap_data_access.query(
-        instrument=instrument,
-        data_level="l0",
-        descriptor="raw",
-        start_date=start_time.strftime("%Y%m%d"),
-        # start_date is >= so we need to add an end_date to restrict the query
-        end_date=start_time.strftime("%Y%m%d"),
-        repointing=repointing,
-    )
+    day = start_time.strftime("%Y%m%d")
+    current_l0_files = [
+        file
+        for file in imap_data_access.query(
+            instrument=instrument,
+            data_level="l0",
+            descriptor="raw",
+            start_date=day,
+            # start_date is >= so we need to add an end_date to restrict the query
+            end_date=day,
+            repointing=repointing,
+        )
+        # Keep only this day's (and pointing's) files. The SDC plans to match
+        # start_date and end_date by the time files cover, and then this query
+        # can also return neighbouring files that overlap the day.
+        if file.get("start_date") == day
+        and (repointing is None or file.get("repointing") == repointing)
+    ]
 
     if not current_l0_files:
         new_l0_path = imap_data_access.ScienceFilePath.generate_from_inputs(
