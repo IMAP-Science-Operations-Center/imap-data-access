@@ -55,7 +55,13 @@ def _job(data_type, descriptor, partition):
 
 
 def _repoint(repoint_id, pointing_start, pointing_end):
-    return Repoint(repoint_id, None, pointing_start, pointing_start, pointing_end)
+    return Repoint(
+        repoint_id=repoint_id,
+        pointing_start=pointing_start,
+        pointing_end=pointing_end,
+        next_repoint_start=None,
+        next_repoint_end=pointing_end,
+    )
 
 
 # Repointing 123's pointing is complete, 124's hasn't ended, 125's ends before
@@ -115,8 +121,8 @@ def test_repoint(reader, repoints):
 @pytest.mark.parametrize(
     ("repointing", "message"),
     [
-        pytest.param(999, "don't have yet", id="no repoint row"),
-        pytest.param(126, "don't have yet", id="no pointing start"),
+        pytest.param(999, "doesn't have yet", id="no repoint row"),
+        pytest.param(126, "doesn't have yet", id="no pointing start"),
         pytest.param(124, "hasn't ended yet", id="pointing not ended"),
     ],
 )

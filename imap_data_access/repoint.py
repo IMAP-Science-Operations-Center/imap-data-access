@@ -1,170 +1,142 @@
-"""Look up repointing maneuvers, and the pointings between them.
+"""Look up pointings in the SDC's pointing table.
 
-The SDC's repoint files are cumulative CSV tables: each one lists every
-repointing maneuver since launch. A pointing is the time between two
-maneuvers, and file names refer to it by the number of the maneuver that
-starts it, as in ``repoint00123``. This module reads the newest repoint file
-from the SDC and works out each pointing's start and end the same way the
-SDC's pointing table does.
+A pointing is the time between two repointing maneuvers. File names refer to
+it by the number of the maneuver that starts it, as in ``repoint00123``. The
+SDC builds its pointing table from the repoint files, and this module reads
+one row of it at a time through the ``/pointing-table`` endpoint.
 """
 
-import csv
 import datetime
-import io
 import logging
 from typing import NamedTuple
 
 import requests
 
-from imap_data_access.io import _get_base_url, _make_request
+from imap_data_access.io import (
+    IMAPDataAccessError,
+    _get_base_url,
+    _make_request,
+    _parse_query_time,
+)
 
 logger = logging.getLogger(__name__)
 
-# The time formats the SDC's pointing table accepts in repoint files.
-_TIME_FORMATS = ("%Y-%m-%dT%H:%M:%S.%f", "%Y-%m-%d %H:%M:%S.%f")
+# Seconds to wait for each try to connect to the SDC, and then to read its
+# answer, so that an outage raises an error instead of hanging.
+_TIMEOUT = (5, 10)
 
 
 class Repoint(NamedTuple):
-    """A repointing maneuver, and the pointing that follows it.
+    """A pointing, and the repointing maneuver that ends it.
 
-    All times are in UTC. A time is None if the repoint file doesn't give it.
+    This is one row of the SDC's pointing table. All times are in UTC. A time
+    is None if the table doesn't have it yet: the latest pointing has only its
+    start until the SDC learns of the next maneuver.
 
     Attributes
     ----------
     repoint_id : int
-        The maneuver's number. File names use it for the pointing that
-        follows, as in ``repoint00123``.
-    repoint_start : datetime.datetime or None
-        When the maneuver starts.
-    repoint_end : datetime.datetime or None
-        When the maneuver ends.
+        The number of the maneuver that starts the pointing. Files from the
+        pointing have it in their names, as in ``repoint00123``.
     pointing_start : datetime.datetime or None
-        When the pointing starts, which is when this maneuver ends.
+        When the pointing starts, which is when maneuver ``repoint_id`` ends.
     pointing_end : datetime.datetime or None
-        When the pointing ends, which is when the next maneuver ends. None if
-        there's no next maneuver yet, while the pointing is still going on.
+        When the pointing ends, which is when the next maneuver ends.
+    next_repoint_start : datetime.datetime or None
+        When the next maneuver, the one that ends the pointing, starts.
+    next_repoint_end : datetime.datetime or None
+        When the next maneuver ends, which is the same as ``pointing_end``.
     """
 
     repoint_id: int
-    repoint_start: datetime.datetime | None
-    repoint_end: datetime.datetime | None
     pointing_start: datetime.datetime | None
     pointing_end: datetime.datetime | None
+    next_repoint_start: datetime.datetime | None
+    next_repoint_end: datetime.datetime | None
 
 
-# The newest repoint file read so far, and the table parsed from it.
-_cache: dict = {"file_path": None, "repoints": {}}
+# Pointings that have ended, by repoint ID. Each is looked up once per process.
+_cache: dict[int, Repoint] = {}
 
 
 def repoint_query(repoint_id: int) -> Repoint | None:
-    """Return a repointing maneuver, and the pointing that follows it.
+    """Return a pointing from the SDC's pointing table, by its repoint ID.
 
-    The times come from the newest repoint file at the SDC, which is read once
-    and then reused. If it doesn't have this maneuver, or the pointing after it
-    hasn't ended, the SDC is checked again for a newer repoint file.
+    A pointing that has ended is looked up once, and then reused for the rest
+    of the process. One that hasn't ended, or that the table doesn't have, is
+    looked up again each time.
 
     Parameters
     ----------
     repoint_id : int
-        The maneuver's number, which is also the number in the names of the
-        files from the pointing that follows it.
+        The number of the repointing maneuver that starts the pointing, which
+        is also the number in the names of the files from the pointing.
 
     Returns
     -------
     Repoint or None
-        The maneuver and the pointing after it, or None if the SDC's repoint
-        files don't have it yet.
+        The pointing, or None if the pointing table doesn't have it yet.
 
     Raises
     ------
     IMAPDataAccessError
-        If the SDC can't be reached, or rejects a request.
+        If the SDC can't be reached in time, or rejects the request.
     """
-    repoint = _repoints().get(repoint_id)
-    if repoint is None or repoint.pointing_end is None:
-        repoint = _repoints(refresh=True).get(repoint_id)
+    if repoint_id in _cache:
+        return _cache[repoint_id]
+    row = _pointing_table_row(repoint_id)
+    if row is None:
+        return None
+    repoint = Repoint(
+        repoint_id=row["pointing_id"],
+        pointing_start=_parse_time(row["pointing_start_utc"]),
+        pointing_end=_parse_time(row["pointing_end_utc"]),
+        next_repoint_start=_parse_time(row["repoint_start_utc"]),
+        next_repoint_end=_parse_time(row["repoint_end_utc"]),
+    )
+    if repoint.pointing_end is not None:
+        _cache[repoint_id] = repoint
     return repoint
 
 
-def _repoints(refresh: bool = False) -> dict[int, Repoint]:
-    """Return the repoint table, reading a newer repoint file if asked to."""
-    if _cache["file_path"] is not None and not refresh:
-        return _cache["repoints"]
-    file_path = _latest_repoint_file()
-    if file_path is not None and file_path != _cache["file_path"]:
-        _cache["repoints"] = _parse_repoints(_read_file(file_path))
-        _cache["file_path"] = file_path
-    return _cache["repoints"]
-
-
 def _clear_cache() -> None:
-    """Forget the repoint table, so that the next lookup reads it again."""
-    _cache["file_path"] = None
-    _cache["repoints"] = {}
+    """Forget the pointings looked up so far."""
+    _cache.clear()
 
 
-def _latest_repoint_file() -> str | None:
-    """Return the path of the SDC's newest repoint file, or None if it has none."""
-    url = f"{_get_base_url()}/repoint-table"
-    request = requests.Request(method="GET", url=url).prepare()
-    with _make_request(request) as response:
-        repoint_files = response.json()
-    if not repoint_files:
-        logger.info("The SDC has no repoint files")
-        return None
-    # Each file holds every maneuver up to its end date, so the newest is the
-    # one with the latest end date, then the highest version.
-    newest = max(
-        repoint_files,
-        key=lambda item: (item["end_date"], item["version"], item["ingestion_date"]),
-    )
-    return newest["file_path"]
+def _pointing_table_row(repoint_id: int) -> dict | None:
+    """Return the pointing table's row for a repoint ID, or None if it has none."""
+    url = f"{_get_base_url()}/pointing-table"
+    request = requests.Request(
+        method="GET", url=url, params={"repoint_id": repoint_id}
+    ).prepare()
+    try:
+        with _make_request(request, timeout=_TIMEOUT) as response:
+            return response.json()
+    except IMAPDataAccessError as error:
+        if _is_missing_pointing(error.__cause__):
+            logger.info("The pointing table has no repoint ID %s", repoint_id)
+            return None
+        raise
 
 
-def _read_file(file_path: str) -> str:
-    """Return the text of a file at the SDC, without saving it to disk."""
-    url = f"{_get_base_url()}/download/{file_path}"
-    logger.info("Reading repoint file %s", file_path)
-    request = requests.Request(method="GET", url=url).prepare()
-    with _make_request(request) as response:
-        return response.content.decode()
+def _is_missing_pointing(error: BaseException | None) -> bool:
+    """Return whether an error is the pointing table's "no such pointing" answer.
+
+    The endpoint answers a repoint ID it doesn't have with a 404 whose body is
+    a JSON string. API Gateway answers a request for a route that doesn't
+    exist, such as on an SDC that doesn't have this endpoint yet, with a 404
+    whose body is a JSON object. That one mustn't look like a missing pointing.
+    """
+    response = getattr(error, "response", None)
+    if response is None or response.status_code != requests.codes.not_found:
+        return False
+    try:
+        return isinstance(response.json(), str)
+    except ValueError:
+        return False
 
 
 def _parse_time(value: str | None) -> datetime.datetime | None:
-    """Return a repoint file time in UTC, or None if it's missing or invalid."""
-    if value is None or value.strip().lower() in ("", "nan", "none"):
-        return None
-    for time_format in _TIME_FORMATS:
-        try:
-            time = datetime.datetime.strptime(value.strip(), time_format)
-        except ValueError:
-            continue
-        return time.replace(tzinfo=datetime.timezone.utc)
-    return None
-
-
-def _parse_repoints(text: str) -> dict[int, Repoint]:
-    """Return the maneuvers and pointings in a repoint file, by repoint ID.
-
-    Each pointing runs from the end of its maneuver to the end of the next
-    maneuver in the file, as in the SDC's pointing table.
-    """
-    rows = [
-        row
-        for row in csv.DictReader(io.StringIO(text))
-        if any(row.values()) and (row.get("repoint_id") or "").strip()
-    ]
-    repoints = {}
-    for i, row in enumerate(rows):
-        next_row = rows[i + 1] if i + 1 < len(rows) else None
-        repoint_end = _parse_time(row["repoint_end_utc"])
-        repoints[int(row["repoint_id"])] = Repoint(
-            repoint_id=int(row["repoint_id"]),
-            repoint_start=_parse_time(row["repoint_start_utc"]),
-            repoint_end=repoint_end,
-            pointing_start=repoint_end,
-            pointing_end=(
-                _parse_time(next_row["repoint_end_utc"]) if next_row else None
-            ),
-        )
-    return repoints
+    """Return a pointing table time in UTC, or None if the table has none."""
+    return None if value is None else _parse_query_time(value, "pointing time")

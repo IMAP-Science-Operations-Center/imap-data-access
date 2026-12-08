@@ -1,24 +1,33 @@
-"""Tests for looking up repointing maneuvers and pointings."""
+"""Tests for looking up pointings in the SDC's pointing table."""
 
+import urllib.parse
 from datetime import datetime, timezone
+from unittest.mock import MagicMock
 
 import pytest
+import requests
 
 import imap_data_access
 from imap_data_access import Repoint, repoint, repoint_query
+from imap_data_access.io import IMAPDataAccessError
 
-HEADER = (
-    "repoint_start_sec_sclk,repoint_start_subsec_sclk,repoint_end_sec_sclk,"
-    "repoint_end_subsec_sclk,repoint_start_utc,repoint_end_utc,repoint_id\n"
-)
+# A row as /pointing-table returns it, for repoint ID 100.
+ROW = {
+    "pointing_id": 100,
+    "pointing_start_utc": "2026-02-10T12:15:00.421900+00:00",
+    "pointing_end_utc": "2026-02-11T12:15:00+00:00",
+    "repoint_start_utc": "2026-02-11T12:00:00+00:00",
+    "repoint_end_utc": "2026-02-11T12:15:00+00:00",
+}
 
-# Three maneuvers, as in a real repoint file, with a blank line at the end.
-REPOINT_FILE = HEADER + (
-    "1,0,2,0,2025-09-27 19:05:04.422138,2025-09-27 19:09:25.421900,1\n"
-    "3,0,4,0,2025-09-29 10:00:06.294434,2025-09-29 10:04:27.294196,2\n"
-    "5,0,6,0,2025-09-30T10:00:07.215668,2025-09-30T10:01:43.215581,3\n"
-    ",,,,,,\n"
-)
+# The latest pointing, which hasn't ended: the table doesn't know the next
+# maneuver yet.
+LATEST = {
+    **ROW,
+    "pointing_end_utc": None,
+    "repoint_start_utc": None,
+    "repoint_end_utc": None,
+}
 
 
 def utc(*args):
@@ -32,142 +41,106 @@ def _clear_repoint_cache():
     repoint._clear_cache()
 
 
-@pytest.fixture
-def sdc(monkeypatch):
-    """Stand in for the SDC: one repoint file, and counts of the requests made."""
-    state = {"files": {"imap/spice/repoint/a.repoint": REPOINT_FILE}, "lists": 0}
-    state["newest"] = "imap/spice/repoint/a.repoint"
-    state["reads"] = []
-
-    def latest():
-        state["lists"] += 1
-        return state["newest"]
-
-    def read(file_path):
-        state["reads"].append(file_path)
-        return state["files"][file_path]
-
-    monkeypatch.setattr(repoint, "_latest_repoint_file", latest)
-    monkeypatch.setattr(repoint, "_read_file", read)
-    return state
+def _respond(mock_send_request, body):
+    """Make every request get a 200 response with this JSON body."""
+    mock_send_request.side_effect = None
+    mock_send_request.return_value.json.return_value = body
 
 
-def test_parse_repoints():
-    repoints = repoint._parse_repoints(REPOINT_FILE)
-    assert list(repoints) == [1, 2, 3]
-    assert repoints[1] == Repoint(
-        repoint_id=1,
-        repoint_start=utc(2025, 9, 27, 19, 5, 4, 422138),
-        repoint_end=utc(2025, 9, 27, 19, 9, 25, 421900),
-        # A pointing runs from the end of its maneuver to the end of the next.
-        pointing_start=utc(2025, 9, 27, 19, 9, 25, 421900),
-        pointing_end=utc(2025, 9, 29, 10, 4, 27, 294196),
+def _fail(mock_send_request, status_code, body):
+    """Make every request fail with this status code and JSON body."""
+    response = MagicMock()
+    response.status_code = status_code
+    response.reason = "Error"
+    response.text = str(body)
+    response.json.return_value = body
+    mock_send_request.side_effect = requests.exceptions.HTTPError(response=response)
+
+
+def test_repoint_query(mock_send_request):
+    _respond(mock_send_request, ROW)
+    assert repoint_query(100) == Repoint(
+        repoint_id=100,
+        pointing_start=utc(2026, 2, 10, 12, 15, 0, 421900),
+        pointing_end=utc(2026, 2, 11, 12, 15),
+        next_repoint_start=utc(2026, 2, 11, 12, 0),
+        next_repoint_end=utc(2026, 2, 11, 12, 15),
     )
-    # Times with a "T" between the date and time are read too.
-    assert repoints[2].pointing_end == utc(2025, 9, 30, 10, 1, 43, 215581)
-    # The last pointing hasn't ended.
-    assert repoints[3].pointing_end is None
-
-
-def test_parse_repoints_missing_times():
-    """Missing or unreadable times are None, as in the SDC's pointing table."""
-    text = HEADER + (
-        "1,0,2,0,2025-09-27 19:05:04.422138,nan,1\n"
-        "3,0,4,0,2025-09-29 10:00:06.294434,2025-09-29 10:04:27,2\n"
-        "5,0,6,0,,2025-09-30 10:01:43.215581,3\n"
+    sent = mock_send_request.call_args
+    url = urllib.parse.urlsplit(sent.args[0].url)
+    assert f"{url.scheme}://{url.netloc}{url.path}" == (
+        f"{imap_data_access.config['DATA_ACCESS_URL']}/pointing-table"
     )
-    repoints = repoint._parse_repoints(text)
-    assert repoints[1].pointing_start is None
-    # A time without fractional seconds isn't read, as in the pointing table.
-    assert repoints[1].pointing_end is None
-    assert repoints[2].pointing_start is None
-    assert repoints[3].repoint_start is None
-    assert repoints[2].pointing_end == utc(2025, 9, 30, 10, 1, 43, 215581)
+    assert urllib.parse.parse_qs(url.query) == {"repoint_id": ["100"]}
+    # A timeout, so that an outage raises an error instead of hanging
+    assert sent.kwargs["timeout"] == repoint._TIMEOUT
 
 
-def test_repoint_query(sdc):
-    assert repoint_query(2).pointing_start == utc(2025, 9, 29, 10, 4, 27, 294196)
-    assert repoint_query(1).repoint_id == 1
-    # The file is read once, and reused for later lookups.
-    assert sdc["lists"] == 1
-    assert sdc["reads"] == ["imap/spice/repoint/a.repoint"]
+def test_repoint_query_reuses_ended_pointings(mock_send_request):
+    """A pointing that has ended is looked up only once."""
+    _respond(mock_send_request, ROW)
+    first = repoint_query(100)
+    assert repoint_query(100) is first
+    mock_send_request.assert_called_once()
 
 
-@pytest.mark.parametrize("repoint_id", [3, 4], ids=["not ended", "not listed"])
-def test_repoint_query_checks_for_a_newer_file(sdc, repoint_id):
-    """A pointing that's missing or hasn't ended sends it back to the SDC."""
-    repoint_query(1)
-    sdc["files"]["imap/spice/repoint/b.repoint"] = REPOINT_FILE.replace(
-        ",,,,,,\n",
-        "7,0,8,0,2025-10-01 10:00:00.000000,2025-10-01 10:03:00.000000,4\n"
-        "9,0,10,0,2025-10-02 10:00:00.000000,2025-10-02 10:03:00.000000,5\n",
-    )
-    sdc["newest"] = "imap/spice/repoint/b.repoint"
+def test_repoint_query_rechecks_pointing_that_has_not_ended(mock_send_request):
+    _respond(mock_send_request, LATEST)
+    latest = repoint_query(100)
+    assert latest.pointing_start == utc(2026, 2, 10, 12, 15, 0, 421900)
+    assert latest.pointing_end is None
+    assert latest.next_repoint_start is None
 
-    found = repoint_query(repoint_id)
-    assert found.pointing_end is not None
-    assert sdc["reads"] == [
-        "imap/spice/repoint/a.repoint",
-        "imap/spice/repoint/b.repoint",
-    ]
+    # Once the next maneuver is known, the next lookup sees it, and keeps it.
+    _respond(mock_send_request, ROW)
+    assert repoint_query(100).pointing_end == utc(2026, 2, 11, 12, 15)
+    repoint_query(100)
+    assert mock_send_request.call_count == 2
 
 
-def test_repoint_query_unknown(sdc):
-    """With no newer file, an unknown maneuver is None, and nothing is reread."""
-    assert repoint_query(99) is None
-    assert sdc["lists"] == 2
-    assert sdc["reads"] == ["imap/spice/repoint/a.repoint"]
+def test_repoint_query_unknown(mock_send_request):
+    """A repoint ID the table doesn't have is None, and is checked again later."""
+    _fail(mock_send_request, 404, "No pointing found for repoint_id 999.")
+    assert repoint_query(999) is None
+    assert repoint_query(999) is None
+    assert mock_send_request.call_count == 2
 
 
-def test_repoint_query_no_files(sdc):
-    sdc["newest"] = None
-    assert repoint_query(1) is None
-    assert sdc["reads"] == []
+@pytest.mark.parametrize(
+    ("status_code", "body"),
+    [
+        # API Gateway's answer for a route it doesn't have
+        pytest.param(404, {"message": "Not Found"}, id="no such endpoint"),
+        pytest.param(400, "Invalid value for repoint_id", id="bad request"),
+        pytest.param(500, {"message": "Internal Server Error"}, id="server error"),
+    ],
+)
+def test_repoint_query_errors(mock_send_request, status_code, body):
+    _fail(mock_send_request, status_code, body)
+    with pytest.raises(IMAPDataAccessError, match=str(status_code)):
+        repoint_query(100)
 
 
-def test_latest_repoint_file(mock_send_request):
-    mock_send_request.return_value.json.return_value = [
-        {
-            "file_path": "imap/spice/repoint/imap_2026_326_01.repoint",
-            "end_date": "2026-11-22, 10:03:27",
-            "version": "01",
-            "ingestion_date": "2026-11-25, 13:50:12",
-        },
-        {
-            "file_path": "imap/spice/repoint/imap_2026_327_01.repoint",
-            "end_date": "2026-11-23, 10:03:27",
-            "version": "01",
-            "ingestion_date": "2026-11-24, 13:50:12",
-        },
-        {
-            "file_path": "imap/spice/repoint/imap_2026_327_02.repoint",
-            "end_date": "2026-11-23, 10:03:27",
-            "version": "02",
-            "ingestion_date": "2026-11-24, 13:50:12",
-        },
-    ]
-    # The latest end date wins, then the highest version, even over a file
-    # that was ingested later.
-    assert (
-        repoint._latest_repoint_file() == "imap/spice/repoint/imap_2026_327_02.repoint"
-    )
-    request = mock_send_request.call_args.args[0]
-    assert request.url == f"{imap_data_access.config['DATA_ACCESS_URL']}/repoint-table"
+def test_repoint_query_404_without_json(mock_send_request):
+    _fail(mock_send_request, 404, None)
+    mock_send_request.side_effect.response.json.side_effect = ValueError("not JSON")
+    with pytest.raises(IMAPDataAccessError, match="404"):
+        repoint_query(100)
 
 
-def test_latest_repoint_file_none(mock_send_request):
-    mock_send_request.return_value.json.return_value = []
-    assert repoint._latest_repoint_file() is None
+def test_repoint_query_unreachable(mock_send_request):
+    mock_send_request.side_effect = requests.exceptions.ConnectTimeout("timed out")
+    with pytest.raises(IMAPDataAccessError, match="timed out"):
+        repoint_query(100)
 
 
-def test_read_file(mock_send_request, monkeypatch):
-    """The file is read through the download endpoint, with the API key route."""
+def test_repoint_query_with_api_key(mock_send_request, monkeypatch):
+    """With an API key, the lookup goes through the API key route."""
     monkeypatch.setitem(imap_data_access.config, "API_KEY", "test-key")
-    mock_send_request.return_value.content = REPOINT_FILE.encode()
-    assert repoint._read_file("imap/spice/repoint/a.repoint") == REPOINT_FILE
+    _respond(mock_send_request, ROW)
+    repoint_query(100)
     request = mock_send_request.call_args.args[0]
-    assert request.url == (
-        f"{imap_data_access.config['DATA_ACCESS_URL']}"
-        "/api-key/download/imap/spice/repoint/a.repoint"
+    assert request.url.startswith(
+        f"{imap_data_access.config['DATA_ACCESS_URL']}/api-key/pointing-table?"
     )
     assert request.headers["x-api-key"] == "test-key"

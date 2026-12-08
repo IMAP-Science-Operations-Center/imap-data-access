@@ -5,7 +5,7 @@ construction: the window of the processing run that makes it, rather than the
 span of the data inside it. It's worked out from the file's name and, for a
 file that a processing job makes, from that job's partition, so that it
 matches the windows the SDC processing pipeline runs jobs over. A file that
-covers a pointing gets the pointing's times from the SDC's repoint file.
+covers a pointing gets the pointing's times from the SDC's pointing table.
 """
 
 import csv
@@ -98,9 +98,8 @@ def nominal_coverage(
     Days start at midnight UTC. A pointing runs from the end of the repointing
     maneuver with the file's repointing number to the end of the next one, as
     in the SDC's pointing table and repoint partitions. Those times come from
-    the SDC's newest repoint file, through
-    :func:`imap_data_access.repoint_query`, so files that cover a pointing need
-    access to the SDC. Other files don't.
+    the pointing table, through :func:`imap_data_access.repoint_query`, so
+    files that cover a pointing need access to the SDC. Other files don't.
 
     Parameters
     ----------
@@ -118,8 +117,8 @@ def nominal_coverage(
     Raises
     ------
     PointingNotFoundError
-        If the file covers a pointing that the SDC's repoint files don't have
-        yet, or that hasn't ended yet.
+        If the file covers a pointing that the SDC's pointing table doesn't
+        have yet, or that hasn't ended yet.
     IMAPDataAccessError
         If the file covers a pointing and the SDC can't be reached.
     CoverageError
@@ -232,12 +231,12 @@ def _day(date: str) -> datetime.datetime:
 
 
 def _pointing_coverage(repointing: int, name: str) -> Coverage:
-    """Return the span of a pointing, from the SDC's repoint file."""
+    """Return the span of a pointing, from the SDC's pointing table."""
     repoint = repoint_query(repointing)
     if repoint is None or repoint.pointing_start is None:
         raise PointingNotFoundError(
-            f"{name} covers repointing {repointing}, which the SDC's repoint "
-            "files don't have yet"
+            f"{name} covers repointing {repointing}, which the SDC's pointing "
+            "table doesn't have yet"
         )
     if repoint.pointing_end is None:
         raise PointingNotFoundError(
