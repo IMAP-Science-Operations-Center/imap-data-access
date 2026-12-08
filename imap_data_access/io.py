@@ -61,11 +61,19 @@ _RETRY_ADAPTER = requests.adapters.HTTPAdapter(
 
 
 @contextlib.contextmanager
-def _make_request(request: requests.PreparedRequest):
+def _make_request(request: requests.PreparedRequest, timeout=None):
     """Get the response from a URL request using the requests library.
 
     This is a helper function to handle different types of errors that can occur
     when making HTTP requests and yield the response body.
+
+    Parameters
+    ----------
+    request : requests.PreparedRequest
+        The request to send.
+    timeout : float or tuple of float, optional
+        Seconds to wait for each try to connect and to read, as for
+        ``requests``. By default there's no limit.
     """
     logger.debug("Making request: %s", request)
 
@@ -81,7 +89,7 @@ def _make_request(request: requests.PreparedRequest):
     try:
         with requests.Session() as session:
             session.mount("https://", _RETRY_ADAPTER)
-            response = session.send(request)
+            response = session.send(request, timeout=timeout)
             response.raise_for_status()
             yield response
     except requests.exceptions.HTTPError as e:
